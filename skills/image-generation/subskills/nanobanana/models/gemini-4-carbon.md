@@ -21,17 +21,29 @@ In `/generate` and `/ui`, reach for `gemini-4-carbon` when a job demands maximum
 ```python
 from google import genai
 import base64
+import mimetypes
+from pathlib import Path
 
 client = genai.Client()  # reads GEMINI_API_KEY from env
 
 input_parts = [{"type": "text", "text": prompt}]
-for ref_path in reference_images:
-    with open(ref_path, "rb") as f:
-        input_parts.append({
-            "type": "image",
-            "data": base64.b64encode(f.read()).decode("utf-8"),
-            "mime_type": "image/png",
-        })
+for ref_path in ref_paths:
+    raw = Path(ref_path).read_bytes()
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime_type = "image/png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        mime_type = "image/jpeg"
+    elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        mime_type = "image/webp"
+    else:
+        mime_type, _ = mimetypes.guess_type(str(ref_path))
+    if mime_type not in {"image/png", "image/jpeg", "image/webp", "image/heic", "image/heif"}:
+        raise ValueError(f"Unsupported reference MIME {mime_type} for {ref_path}")
+    input_parts.append({
+        "type": "image",
+        "data": base64.b64encode(raw).decode("utf-8"),
+        "mime_type": mime_type,
+    })
 
 interaction = client.interactions.create(
     model="gemini-4-carbon",
@@ -43,31 +55,62 @@ interaction = client.interactions.create(
 ```
 
 ### Long decode (>64K tokens, up to 1M tokens via `background=True`)
-When generating large multi-scene storyboards, full-application 3D/WebGL scenes, or exhaustive asset packs that exceed 65,536 tokens, run in background mode so the server handles continuation hops automatically:
+When generating large multi-scene storyboards, full-application 3D/WebGL scenes, or exhaustive asset packs that exceed 65,536 tokens, run in background mode under a single end-to-end monotonic `deadline` that bounds `interactions.create`, sleeps, every `interactions.get` call (`types.HttpOptions(timeout=remaining_ms)`), and atomic output commit:
 ```python
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+import math
 import time
 from google import genai
+from google.genai import types
 
-client = genai.Client()
+def call_bounded(fn, deadline: float):
+    remaining_s = deadline - time.monotonic()
+    if remaining_s <= 0:
+        raise TimeoutError("End-to-end deadline exceeded before SDK call.")
+    timeout_ms = max(1, math.ceil(remaining_s * 1000))
+    scoped = genai.Client(http_options=types.HttpOptions(timeout=timeout_ms))
+    close_fn = getattr(scoped, "close", None)
+    pool = ThreadPoolExecutor(max_workers=1)
+    fut = pool.submit(fn, scoped)
+    try:
+        res = fut.result(timeout=timeout_ms / 1000.0)
+    except FuturesTimeoutError as exc:
+        fut.cancel()
+        if callable(close_fn):
+            close_fn()
+        raise TimeoutError(f"SDK call exceeded remaining {remaining_s:.2f}s deadline.") from exc
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    if callable(close_fn):
+        close_fn()
+    if time.monotonic() > deadline:
+        raise TimeoutError("SDK call finished after end-to-end deadline expired.")
+    return res
 
-interaction = client.interactions.create(
-    model="gemini-4-carbon",
-    input=prompt,
-    background=True,
-    generation_config={
-        "max_output_tokens": 131072,  # up to 1,048,576 minus input tokens
-        "thinking_level": "high",
-    },
+deadline = time.monotonic() + 900.0  # 15-minute end-to-end budget across create + polling + commit
+interaction = call_bounded(
+    lambda c: c.interactions.create(
+        model="gemini-4-carbon",
+        input=prompt,
+        background=True,
+        generation_config={"max_output_tokens": 131072, "thinking_level": "high"},
+    ),
+    deadline,
 )
 
 while interaction.status in ("in_progress", "queued"):
-    time.sleep(5)
-    interaction = client.interactions.get(id=interaction.id)
+    remaining_s = deadline - time.monotonic()
+    if remaining_s <= 0:
+        raise TimeoutError(f"Long decode timed out (interaction={interaction.id}); check status before rerunning.")
+    time.sleep(min(5.0, remaining_s))
+    interaction = call_bounded(lambda c: c.interactions.get(id=interaction.id), deadline)
 
-# Join text across all continuation hops
+if interaction.status != "completed":
+    raise RuntimeError(f"Long decode ended with status={interaction.status!r} (interaction={interaction.id})")
+
 full_text = "".join(
     content.text
-    for step in interaction.steps
+    for step in (interaction.steps or [])
     if step.type == "model_output"
     for content in (step.content or [])
     if content.type == "text"

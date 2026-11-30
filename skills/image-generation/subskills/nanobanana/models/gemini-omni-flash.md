@@ -42,17 +42,28 @@ with open(output_path, "wb") as f:
 Gemini Omni 1.2 Flash binds uploaded images and videos to their roles using **natural language** based on their order in `input` (do **not** use deprecated `<FIRST_FRAME>`, `<LAST_FRAME>`, or `<IMAGE_REF_N>` tags):
 ```python
 import base64
+import mimetypes
+from pathlib import Path
 from google import genai
 
 client = genai.Client()
 
-with open(image_path, "rb") as f:
-    frame_bytes = f.read()
+frame_bytes = Path(image_path).read_bytes()
+if frame_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+    mime_type = "image/png"
+elif frame_bytes.startswith(b"\xff\xd8\xff"):
+    mime_type = "image/jpeg"
+elif frame_bytes[:4] == b"RIFF" and frame_bytes[8:12] == b"WEBP":
+    mime_type = "image/webp"
+else:
+    mime_type, _ = mimetypes.guess_type(str(image_path))
+if mime_type not in {"image/png", "image/jpeg", "image/webp"}:
+    raise ValueError(f"Unsupported starting-frame MIME {mime_type} for {image_path}")
 
 interaction = client.interactions.create(
     model="gemini-omni-1.2-flash",
     input=[
-        {"type": "image", "data": base64.b64encode(frame_bytes).decode("utf-8"), "mime_type": "image/png"},
+        {"type": "image", "data": base64.b64encode(frame_bytes).decode("utf-8"), "mime_type": mime_type},
         {"type": "text", "text": f"Use this image as the starting frame. {prompt}"},
     ],
     response_format={"type": "video", "aspect_ratio": "16:9", "resolution": "720p", "duration": "5s"},
@@ -86,33 +97,97 @@ extended = client.interactions.create(
 )
 ```
 
-### Large outputs (>4MB / 1080p / 4K) — retrieve via URI
+### Large outputs (>4MB / 1080p / 4K) — end-to-end deadline across create, poll, download, and atomic write
+Every SDK call (`interactions.create`, each `files.get` poll, and the final `files.download`) plus inter-poll sleeps and atomic staging commit must share **one monotonic `deadline`**, shrinking `types.HttpOptions(timeout=timeout_ms)` to the remaining budget on every call and cleaning up `.part` staging files on timeout or error:
 ```python
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+import math
+import os
+import re
 import time
+import uuid
+from pathlib import Path
+from urllib.parse import urlparse
 from google import genai
+from google.genai import types
 
-client = genai.Client()
+def call_bounded(fn, deadline: float):
+    remaining_s = deadline - time.monotonic()
+    if remaining_s <= 0:
+        raise TimeoutError("End-to-end deadline exceeded before SDK call.")
+    timeout_ms = max(1, math.ceil(remaining_s * 1000))
+    scoped = genai.Client(http_options=types.HttpOptions(timeout=timeout_ms))
+    close_fn = getattr(scoped, "close", None)
+    pool = ThreadPoolExecutor(max_workers=1)
+    fut = pool.submit(fn, scoped)
+    try:
+        res = fut.result(timeout=timeout_ms / 1000.0)
+    except FuturesTimeoutError as exc:
+        fut.cancel()
+        if callable(close_fn):
+            close_fn()
+        raise TimeoutError(f"SDK call exceeded remaining {remaining_s:.2f}s deadline.") from exc
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    if callable(close_fn):
+        close_fn()
+    if time.monotonic() > deadline:
+        raise TimeoutError("SDK call finished after end-to-end deadline expired.")
+    return res
 
-interaction = client.interactions.create(
-    model="gemini-omni-1.2-flash",
-    input=prompt,
-    response_format={"type": "video", "resolution": "1080p", "duration": "10s", "delivery": "uri"},
+total_budget_s = 600.0  # 10-minute end-to-end budget (use 900.0 for 15s 4K clips)
+poll_interval_s = 5.0
+deadline = time.monotonic() + total_budget_s
+
+out_path = Path(output_path)
+if out_path.is_symlink() or out_path.exists():
+    raise RuntimeError(f"Refusing symlink or existing destination: {out_path}")
+
+interaction = call_bounded(
+    lambda c: c.interactions.create(
+        model="gemini-omni-1.2-flash",
+        input=prompt,
+        response_format={"type": "video", "resolution": "1080p", "duration": "10s", "delivery": "uri"},
+    ),
+    deadline,
 )
 
 video_output = interaction.output_video
-file_name = video_output.uri.split("/")[-1]
+parsed = urlparse((video_output.uri if video_output else "") or "")
+match = re.fullmatch(r"/(?:v1(?:beta)?/)?(files/[a-z0-9-]+)", parsed.path)
+if parsed.scheme != "https" or parsed.hostname != "generativelanguage.googleapis.com" or parsed.query or parsed.fragment or not match:
+    raise RuntimeError(f"Untrusted or malformed video output URI: {getattr(video_output, 'uri', None)}")
+resource_name = match.group(1)
 
 while True:
-    f_info = client.files.get(name=f"files/{file_name}")
-    if f_info.state.name == "ACTIVE":
+    f_info = call_bounded(lambda c: c.files.get(name=resource_name), deadline)
+    state = getattr(f_info.state, "name", f_info.state)
+    if state == "ACTIVE":
         break
-    if f_info.state.name == "FAILED":
-        raise RuntimeError("Generation failed.")
-    time.sleep(5)
+    if state == "FAILED":
+        raise RuntimeError(f"Video generation failed on Files API ({resource_name}, interaction={interaction.id}).")
+    remaining_s = deadline - time.monotonic()
+    if remaining_s <= 0:
+        raise TimeoutError(f"Timed out polling {resource_name} (interaction={interaction.id}); check remote status before rerunning.")
+    time.sleep(min(poll_interval_s, remaining_s))
 
-video_bytes = client.files.download(file=video_output.uri)
-with open(output_path, "wb") as f:
-    f.write(video_bytes)
+# Final download is bounded by the SAME remaining deadline budget
+video_bytes = call_bounded(lambda c: c.files.download(file=resource_name), deadline)
+if not video_bytes:
+    raise RuntimeError(f"Downloaded empty video payload for {resource_name}")
+
+out_path.parent.mkdir(parents=True, exist_ok=True)
+tmp_path = out_path.parent / f".{out_path.name}.{uuid.uuid4().hex}.part"
+committed = False
+try:
+    tmp_path.write_bytes(video_bytes)
+    if time.monotonic() > deadline:
+        raise TimeoutError(f"Deadline expired before committing {out_path} (interaction={interaction.id}).")
+    os.replace(tmp_path, out_path)
+    committed = True
+finally:
+    if not committed and tmp_path.exists():
+        tmp_path.unlink(missing_ok=True)
 ```
 
 ## Response handling

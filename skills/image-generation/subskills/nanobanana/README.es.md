@@ -1,4 +1,4 @@
-# generate-nanobanana
+# nanobanana-skill — Skill de Nano Banana para imágenes y video (Nano Banana Pro, 2.1 y Gemini 4) en Claude Code, Cursor y Antigravity
 
 *Leer en otros idiomas: [English](README.md), [Español](README.es.md).*
 
@@ -8,7 +8,7 @@
 [![Instalación vía skills CLI](https://img.shields.io/badge/instalar-npx%20skills%20add-brightgreen)](https://github.com/vercel-labs/skills)
 [![Destacado en Agentic Awesome Skills](https://img.shields.io/badge/Destacado%20en-Agentic%20Awesome%20Skills-8A2BE2)](https://github.com/sickn33/agentic-awesome-skills)
 
-> Skill para la generación de imágenes, videos y razonamiento visual con IA usando Google Gemini (Nano Banana 2 Lite, Nano Banana 2.1, Nano Banana Pro, Gemini Omni 1.2 Flash, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Neon, Gemini 4 Hydrogen). Compatible con **Antigravity**, **Antigravity CLI**, **Claude Code**, **Cursor** y otros entornos de agentes. Control de costos antes de ejecuciones de pago, imágenes de referencia reales y un registro de prompts al lado de cada archivo.
+> Skill de Nano Banana (`/generate`) para la generación de imágenes, videos y razonamiento visual con IA usando Google Gemini (Nano Banana 2 Lite, Nano Banana 2.1, Nano Banana Pro, Gemini Omni 1.2 Flash, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Neon, Gemini 4 Hydrogen). Compatible con **Antigravity**, **Antigravity CLI**, **Claude Code**, **Cursor** y otros entornos de agentes. Control de costos antes de ejecuciones de pago, imágenes de referencia reales y un registro de prompts al lado de cada archivo.
 
 Un solo comando que genera imágenes, videos, storyboards y visuales por código a través de los modelos de medios y razonamiento de Gemini de Google, que nunca te sorprende con una factura inesperada y archiva cada resultado —con el prompt exacto que lo generó— en una sola carpeta.
 
@@ -17,8 +17,9 @@ Un solo comando que genera imágenes, videos, storyboards y visuales por código
 
 **Por qué la gente prefiere esto en lugar de llamar a la API directamente:**
 
-- **Control de aprobación en cada llamada de pago** — imagen, video o razonamiento, la skill cotiza el modelo y el costo esperado primero y espera tu aprobación. Sin facturas sorpresa.
-- **Referencias reales, nunca descritas** — tu logotipo, rostro o estilo real se cargan tal cual, no se aproximan a partir de una descripción de texto.
+- **Control de aprobación + Razonamiento del Prompt en cada llamada de pago** — imagen, video o razonamiento, la skill transforma ideas vagas o listas de etiquetas (*tag soup*) en un prompt en lenguaje natural de nivel estudio, explica **`WHY THESE CHOICES`**, cotiza el modelo y el costo esperado y espera tu aprobación (o ejecuta `/generate prompt` a costo $0.00 solo para diseñar prompts). Sin facturas sorpresa.
+- **Referencias reales, traducción 2D a 3D y control por wireframes** — tu logotipo, rostro, capturas de estilo, planos arquitectónicos 2D o bocetos de composición se cargan con detección real de MIME, nunca aproximados en texto.
+- **Tipografía en imagen y localización visual** — renderizado exacto de texto `"entre comillas"` más traducción visual en un turno (`/generate localize`) preservando iluminación y diseño.
 - **Un registro de prompt al lado de cada archivo** — mismo nombre base, sidecar `.json`, así que "¿qué prompt generó esto?" siempre tiene respuesta, meses después.
 - **Borrador económico, acabado de calidad** — alterna automáticamente entre Lite, Nano Banana 2.1, Pro y la familia Gemini 4 (Argon, Neon, Hydrogen) según si estás iterando, finalizando o armando storyboards.
 - **Exclusivo para Google, funciones desde el primer día** — una sola clave de API, una sola factura, y las relaciones de aspecto panorámicas de Nano Banana 2.1, la fusión de múltiples imágenes de Nano Banana Pro, el video de 3s–15s en 1080p/4K y audio sincronizado de Omni 1.2 Flash, o el razonamiento de storyboards y código visual de 1M de tokens de Gemini 4 Argon, Neon y Hydrogen el mismo día de su lanzamiento, sin intermediarios.
@@ -80,9 +81,9 @@ Esto utiliza `npx` con el [skills CLI](https://github.com/vercel-labs/skills), q
 Si prefieres hacerlo manualmente:
 
 ```bash
-git clone https://github.com/AntonioCardenas/generate-nanobanana ~/tools/generate-nanobanana
+git clone https://github.com/AntonioCardenas/generate-nanobanana ~/tools/nanobanana-skill
 mkdir -p ~/.claude/skills
-cp -R ~/tools/generate-nanobanana ~/.claude/skills/generate
+cp -R ~/tools/nanobanana-skill ~/.claude/skills/generate
 ```
 
 **Reinicia tu sesión del agente solo si esta es la primera skill que instalas.** La mayoría de los agentes (Claude Code incluido) vigilan un directorio de skills ya existente y detectan skills nuevas o actualizadas a mitad de sesión sin reiniciar — pero la primerísima instalación crea ese directorio, y el detector de cambios solo cubre directorios que ya existían cuando comenzó la sesión. Si `/generate` no aparece justo después de instalar, reinicia una vez; después de eso, las actualizaciones se aplican en caliente.
@@ -101,7 +102,7 @@ Luego simplemente pregunta:
 /generate a 16:9 thumbnail for my Angular signals article, use refs/logo.png
 ```
 
-El repositorio se llama `generate-nanobanana` para que sea fácil de encontrar; la skill se instala bajo la carpeta `generate` (ver los pasos de instalación arriba), que es lo que agentes como Claude Code convierten en el comando `/generate` — así el comando se mantiene corto sin importar el nombre del repositorio.
+El proyecto se llama `nanobanana-skill` (repositorio en GitHub: `AntonioCardenas/generate-nanobanana`) para que sea fácil de encontrar; la skill se instala bajo la carpeta `generate` (ver los pasos de instalación arriba), que es lo que agentes como Claude Code convierten en el comando `/generate` — así el comando se mantiene corto sin importar el nombre del proyecto.
 
 ## Cómo fluye una generación
 
@@ -162,6 +163,8 @@ Casi todo en esta skill es una restricción, y son estas restricciones las que l
 
 ```
 SKILL.md                          el cerebro: tabla de ruteo, reglas, contrato de registro
+references/
+  prompt-engineering.md           reglas de oro, descubrimiento en 9 dimensiones, 2D a 3D, localización y validador $0
 models/
   nano-banana-2-lite.md           receta de borrador de imagen — síncrono, 1K, latencia <2s, predeterminado
   nano-banana-2.md                receta de imagen estándar — Nano Banana 2.1 (1K-4K, panorámico, hasta 14 refs)
